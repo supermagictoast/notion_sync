@@ -1,0 +1,132 @@
+notion:
+  token_env: NOTION_TOKEN
+  api_version: "2026-03-11"
+  base_url: "https://api.notion.com/v1"
+  request_timeout_seconds: 30
+
+target:
+  name: internal_evidence_assets
+  # 推荐直接填 data source id
+  notion_data_source_id: "35ba8ac0f04b805f9797c303e559bbf0"
+
+  # 可保留 database_id 作为备用；如果没填 data_source_id，代码会尝试从 database 里找 data_sources
+  notion_database_id: "35ba8ac0f04b805f9797c303e559bbf0"
+  primary_key: evidence_id
+
+session:
+  long_running: true
+  use_session_lock: true
+  lock_file: runtime/session.lock
+  state_file: runtime/session_state.json
+  heartbeat_seconds: 60
+  graceful_shutdown: true
+
+clipboard:
+  enabled: true
+  poll_seconds: 2
+  require_marker: true
+  marker: NOTION_SYNC_RECORD
+  accepted_formats:
+    - json
+  ignore_unmarked_content: true
+  process_initial_content: false
+  max_text_chars: 500000
+
+queue:
+  base_dir: queue
+  pending_dir: queue/pending
+  processing_dir: queue/processing
+  done_dir: queue/done
+  error_dir: queue/error
+  atomic_write: true
+  duplicate_clipboard_hash_policy: skip
+
+runtime:
+  base_dir: runtime
+  clipboard_state_file: runtime/clipboard_state.json
+  processed_clipboard_hashes_file: runtime/processed_clipboard_hashes.json
+  sync_state_file: runtime/sync_state.json
+
+logs:
+  base_dir: logs
+  session_log_prefix: session
+  error_log_prefix: error
+
+inputs:
+  base_dir: inputs
+  manual_fallback_input: inputs/manual_fallback_input.json
+
+sync:
+  enabled: true
+  poll_seconds: 5
+  write_mode: preview
+  max_files_per_cycle: 20
+  empty_queue_log_seconds: 60
+  allow_create: true
+  allow_update: true
+  stop_on_schema_mismatch: true
+  stop_on_duplicate_primary_key: true
+  move_failed_records_to_error: true
+  refresh_schema_each_file: true
+  clear_empty_values: false
+
+fields:
+  evidence_id:
+    notion_field: evidence_id
+    role: primary_key
+    required: true
+    adapter: title_or_rich_text
+
+  evidence_collection:
+    notion_field: evidence_collection
+    required: true
+    adapter: rich_text
+
+  evidence_name:
+    notion_field: evidence_name
+    required: false
+    adapter: rich_text
+
+  scene_type:
+    notion_field: scene_type
+    required: false
+    adapter: select_or_multi_select
+
+  evidence_type:
+    notion_field: evidence_type
+    required: false
+    adapter: select
+
+  files_and_media:
+    notion_field: files_and_media
+    required: false
+    adapter: path_text
+    upload_file: false
+
+  evidence_description:
+    notion_field: evidence_description
+    required: false
+    adapter: rich_text
+
+  business_context:
+    notion_field: business_context
+    required: false
+    adapter: rich_text
+
+  sources:
+    notion_field: sources
+    required: false
+    adapter: relation
+
+  created_at:
+    notion_field: created_at
+    required: false
+    adapter: date
+
+  updated_at:
+    notion_field: updated_at
+    required: false
+    adapter: date
+
+validation:
+  allow_unknown_record_fields: false

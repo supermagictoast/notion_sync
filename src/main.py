@@ -5,12 +5,6 @@ import sys
 from pathlib import Path
 
 from dotenv import load_dotenv
-# 在 main 函数的最开始处调用它
-def main(argv: list[str] | None = None) -> int:
-    load_dotenv()  # <-- 新增这一行：启动时自动把 .env 里的密码加载到系统内存中
-    
-    project_root = get_project_root()
-    # ... 后面的代码保持不变 ...
 
 from cli import parse_args
 from config_loader import ConfigError, ensure_project_directories, load_config
@@ -22,8 +16,27 @@ def get_project_root() -> Path:
     return Path(__file__).resolve().parents[1]
 
 
+def load_project_env(project_root: Path) -> None:
+    """
+    Load local token/config environment files.
+
+    token.env is intentionally supported because this project keeps
+    NOTION_TOKEN there instead of relying on a system-level environment variable.
+    """
+    token_env_path = project_root / "token.env"
+    default_env_path = project_root / ".env"
+
+    if token_env_path.exists():
+        load_dotenv(dotenv_path=token_env_path, override=False)
+
+    if default_env_path.exists():
+        load_dotenv(dotenv_path=default_env_path, override=False)
+
+
 def main(argv: list[str] | None = None) -> int:
     project_root = get_project_root()
+    load_project_env(project_root)
+
     args = parse_args(argv)
 
     try:

@@ -3,9 +3,16 @@ from __future__ import annotations
 import logging
 import os
 import time
+from pathlib import Path
 from typing import Any
 
 import requests
+
+try:
+    from dotenv import load_dotenv
+except ImportError:  # pragma: no cover
+    load_dotenv = None
+
 
 from config_loader import AppConfig
 
@@ -49,14 +56,116 @@ class NotionClient:
 
     def _load_token(self) -> str:
         token_env = str(self.config.get("notion.token_env", "NOTION_TOKEN"))
+
         token = os.getenv(token_env)
 
-        if not token:
-            raise NotionConfigError(
-                f"Missing Notion token. Set environment variable: {token_env}"
+        if token and token.strip():
+            return token.strip()
+
+        loaded_paths = self._load_local_env_files(token_env)
+
+        token = os.getenv(token_env)
+
+        if token and token.strip():
+            self.logger.info(
+                "Loaded Notion token from local env file. token_env=%s",
+                token_env,
+            )
+            return token.strip()
+
+        searched = ", ".join(str(path) for path in loaded_paths)
+
+        raise NotionConfigError(
+            f"Missing Notion token. Set environment variable: {token_env}. "
+            f"Also checked local env files: {searched}"
+        )
+
+
+    def _load_local_env_files(self, token_env: str) -> list[Path]:
+        checked_paths: list[Path] = []
+
+        for env_path in self._candidate_env_paths():
+            checked_paths.append(env_path)
+
+            if not env_path.exists():
+                continue
+
+            if load_dotenv is not None:
+                load_dotenv(dotenv_path=env_path, override=False)
+            else:
+                self._manual_load_env_file(env_path)
+
+            token = os.getenv(token_env)
+
+            if token and token.strip():
+                break
+
+        return checked_paths
+
+
+    def _candidate_env_paths(self) -> list[Path]:
+        paths: list[Path] = []
+
+        project_root = Path(__file__).resolve().parents[1]
+
+        paths.extend(
+            [
+                project_root / "token.env",
+                project_root / ".env",
+                Path.cwd() / "token.env",
+                Path.cwd() / ".env",
+            ]
+        )
+
+        config_path = getattr(self.config, "path", None)
+
+        if config_path is not None:
+            config_path = Path(config_path)
+            paths.extend(
+                [
+                    config_path.parent / "token.env",
+                    config_path.parent / ".env",
+                    config_path.parent.parent / "token.env",
+                    config_path.parent.parent / ".env",
+                ]
             )
 
-        return token
+        unique_paths: list[Path] = []
+        seen: set[str] = set()
+
+        for path in paths:
+            key = str(path)
+
+            if key in seen:
+                continue
+
+            seen.add(key)
+            unique_paths.append(path)
+
+        return unique_paths
+
+
+    def _manual_load_env_file(self, env_path: Path) -> None:
+        try:
+            lines = env_path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return
+
+        for line in lines:
+            stripped = line.strip()
+
+            if not stripped or stripped.startswith("#"):
+                continue
+
+            if "=" not in stripped:
+                continue
+
+            key, value = stripped.split("=", 1)
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+
+            if key and key not in os.environ:
+                os.environ[key] = value
 
     def resolve_data_source_id(self) -> str:
         data_source_id = (

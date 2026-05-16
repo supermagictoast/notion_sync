@@ -1,251 +1,284 @@
 from __future__ import annotations
 
 import logging
-import traceback
-from datetime import datetime, timezone
-from pathlib import Path
-from threading import Event
 from typing import Any
 
 from config_loader import AppConfig
-from queue_locker import QueueClaimError, QueueLocker, QueueMoveError
-from queue_reader import QueueReadError, QueueReader
-from sync_engine import SyncEngine, SyncEngineError
-from validators import QueuePayloadValidator, QueueValidationError
+from field_mapper import FieldMapper
+from notion_client import NotionClient
+from schema_reader import DataSourceSchema, SchemaReader
 
 
-def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+class SyncEngineError(Exception):
+    pass
 
 
-class QueueSyncWorker:
+class SyncEngine:
     """
-    Phase 4 queue worker.
+    Business sync entrypoint.
 
     Responsibilities:
-    - Continuously scan queue/pending.
-    - Move pending files to processing.
-    - Read JSON.
-    - Validate local queue structure.
-    - Call SyncEngine as the only business sync entrypoint.
-    - Move successful files to done.
-    - Move failed files to error.
+    - In preview mode: return a dry-run result without Notion writes.
+    - In confirm mode: return a confirmation-required result without Notion writes.
+    - In auto mode: create or update Notion pages through NotionClient.
 
     Boundary:
-    - Does not import notion_client directly.
-    - Does not build Notion payload directly.
+    - Does not read clipboard.
+    - Does not move queue files.
     - Does not upload files.
+    - Does not manage worker lifecycle.
     """
+
+    VALID_MODES = {"preview", "confirm", "auto"}
 
     def __init__(self, config: AppConfig, mode: str) -> None:
         self.config = config
         self.mode = mode
         self.logger = logging.getLogger(__name__)
 
-        self.reader = QueueReader(config)
-        self.locker = QueueLocker(config)
-        self.validator = QueuePayloadValidator(config)
-        self.sync_engine = SyncEngine(config=config, mode=mode)
+        if self.mode not in self.VALID_MODES:
+            raise SyncEngineError(f"Unsupported sync mode: {self.mode}")
 
-        self.poll_seconds = float(self.config.get("sync.poll_seconds", 5))
-        self.max_files_per_cycle = int(
-            self.config.get("sync.max_files_per_cycle", 20)
-        )
-        self.empty_queue_log_seconds = int(
-            self.config.get("sync.empty_queue_log_seconds", 60)
-        )
+        self.primary_key = str(self.config.require("target.primary_key"))
+        self.fields = self.config.require("fields")
 
-    def run(self, shutdown_event: Event) -> None:
-        self.logger.info(
-            "Queue sync worker started in phase 4 Notion-sync mode. "
-            "poll_seconds=%s mode=%s",
-            self.poll_seconds,
-            self.mode,
-        )
+        if not isinstance(self.fields, dict):
+            raise SyncEngineError("Config field 'fields' must be a mapping.")
 
-        last_empty_log_at = 0.0
+        self.primary_field_config = self.fields.get(self.primary_key)
 
-        while not shutdown_event.is_set():
-            try:
-                pending_files = self.reader.list_pending_files()
+        if not isinstance(self.primary_field_config, dict):
+            raise SyncEngineError(
+                f"Primary key {self.primary_key!r} is not declared under fields."
+            )
 
-                if not pending_files:
-                    last_empty_log_at = self._maybe_log_empty_queue(
-                        last_empty_log_at
-                    )
-                    shutdown_event.wait(timeout=self.poll_seconds)
-                    continue
+        self.notion_client: NotionClient | None = None
+        self.schema_reader: SchemaReader | None = None
+        self.field_mapper: FieldMapper | None = None
+        self.data_source_id: str | None = None
+        self.schema: DataSourceSchema | None = None
 
-                self._process_pending_batch(
-                    pending_files=pending_files,
-                    shutdown_event=shutdown_event,
-                )
+    def sync_queue_data(self, queue_data: dict[str, Any]) -> dict[str, Any]:
+        """
+        Sync a validated queue file payload.
 
-            except Exception as exc:
-                self.logger.exception(
-                    "Queue sync worker cycle failed. Continuing. Error=%s",
-                    exc,
-                )
-                shutdown_event.wait(timeout=self.poll_seconds)
-
-        self.logger.info("Queue sync worker stopped.")
-
-    def _process_pending_batch(
-        self,
-        pending_files: list[Path],
-        shutdown_event: Event,
-    ) -> None:
-        selected_files = pending_files[: self.max_files_per_cycle]
-
-        self.logger.info(
-            "Queue sync worker found %s pending file(s). Processing up to %s.",
-            len(pending_files),
-            len(selected_files),
-        )
-
-        for pending_file in selected_files:
-            if shutdown_event.is_set():
-                self.logger.info(
-                    "Shutdown requested. Stopping before claiming next queue file."
-                )
-                return
-
-            self._process_one_pending_file(pending_file)
-
-    def _process_one_pending_file(self, pending_file: Path) -> None:
-        processing_file: Path | None = None
-
+        The queue worker is responsible for local validation before calling this.
+        This method still checks the minimal shape it needs.
+        """
         try:
-            processing_file = self.locker.claim_pending_file(pending_file)
-            queue_data = self.reader.read_json_file(processing_file)
+            payload = queue_data.get("payload")
 
-            validated = self.validator.validate(queue_data)
-            sync_result = self.sync_engine.sync_queue_data(queue_data)
+            if not isinstance(payload, dict):
+                raise SyncEngineError("Queue payload must be an object.")
 
-            self._annotate_success(
-                queue_data=queue_data,
-                validated_record_count=validated.record_count,
-                sync_result=sync_result,
-            )
+            records = payload.get("records")
 
-            self.reader.write_json_file_atomic(processing_file, queue_data)
-            done_file = self.locker.move_to_done(processing_file)
+            if not isinstance(records, list) or not records:
+                raise SyncEngineError("Queue payload records must be a non-empty list.")
 
-            self.logger.info(
-                "Queue file synced or previewed and moved to done. file=%s records=%s",
-                done_file,
-                validated.record_count,
-            )
+            if self.mode == "preview":
+                return self._preview(records)
 
-        except QueueClaimError as exc:
-            self.logger.warning(
-                "Could not claim pending file. Skipping. file=%s error=%s",
-                pending_file,
-                exc,
-            )
+            if self.mode == "confirm":
+                return self._confirm_required(records)
 
-        except (QueueReadError, QueueValidationError, SyncEngineError) as exc:
-            self.logger.warning(
-                "Queue file failed. file=%s error=%s",
-                processing_file or pending_file,
-                exc,
-            )
+            if self.mode == "auto":
+                return self._auto_sync(records)
 
-            if processing_file is not None and processing_file.exists():
-                self._mark_processing_file_as_error(
-                    processing_file=processing_file,
-                    error_type=type(exc).__name__,
-                    error_message=str(exc),
-                )
+            raise SyncEngineError(f"Unsupported sync mode: {self.mode}")
+
+        except SyncEngineError:
+            raise
 
         except Exception as exc:
-            self.logger.exception(
-                "Unexpected queue processing error. file=%s error=%s",
-                processing_file or pending_file,
-                exc,
+            raise SyncEngineError(str(exc)) from exc
+
+    def _preview(self, records: list[dict[str, Any]]) -> dict[str, Any]:
+        planned_records = []
+
+        for index, record in enumerate(records):
+            planned_records.append(
+                {
+                    "index": index,
+                    "primary_key": self._record_primary_key_value(record),
+                    "planned_action": "preview_only",
+                    "write_performed": False,
+                }
             )
 
-            if processing_file is not None and processing_file.exists():
-                self._mark_processing_file_as_error(
-                    processing_file=processing_file,
-                    error_type=type(exc).__name__,
-                    error_message=str(exc),
-                    traceback_text=traceback.format_exc(),
-                )
-
-    def _annotate_success(
-        self,
-        queue_data: dict[str, Any],
-        validated_record_count: int,
-        sync_result: dict[str, Any],
-    ) -> None:
-        queue_data["sync_status"] = {
-            "status": "handled",
-            "handled_at": utc_now_iso(),
+        return {
             "mode": self.mode,
-            "validated_record_count": validated_record_count,
-            "sync_result": sync_result,
+            "write_performed": False,
+            "record_count": len(records),
+            "records": planned_records,
+            "note": "Preview mode does not perform Notion writes.",
+        }
+
+    def _confirm_required(self, records: list[dict[str, Any]]) -> dict[str, Any]:
+        planned_records = []
+
+        for index, record in enumerate(records):
+            planned_records.append(
+                {
+                    "index": index,
+                    "primary_key": self._record_primary_key_value(record),
+                    "planned_action": "confirmation_required",
+                    "write_performed": False,
+                }
+            )
+
+        return {
+            "mode": self.mode,
+            "write_performed": False,
+            "requires_confirmation": True,
+            "record_count": len(records),
+            "records": planned_records,
             "note": (
-                "In preview mode, no Notion write is performed. "
-                "In confirm/auto mode, SyncEngine controls Notion writes."
+                "Confirm mode is intentionally non-writing in this minimal build. "
+                "Use auto mode when the workflow is ready to write."
             ),
         }
 
-    def _mark_processing_file_as_error(
+    def _auto_sync(self, records: list[dict[str, Any]]) -> dict[str, Any]:
+        self._ensure_notion_ready()
+
+        assert self.notion_client is not None
+        assert self.field_mapper is not None
+        assert self.schema is not None
+        assert self.data_source_id is not None
+
+        synced_records = []
+
+        for index, record in enumerate(records):
+            synced_records.append(
+                self._sync_one_record(
+                    index=index,
+                    record=record,
+                    data_source_id=self.data_source_id,
+                    schema=self.schema,
+                )
+            )
+
+        return {
+            "mode": self.mode,
+            "write_performed": True,
+            "data_source_id": self.data_source_id,
+            "record_count": len(records),
+            "records": synced_records,
+        }
+
+    def _ensure_notion_ready(self) -> None:
+        if (
+            self.notion_client is not None
+            and self.schema_reader is not None
+            and self.field_mapper is not None
+            and self.data_source_id is not None
+            and self.schema is not None
+        ):
+            return
+
+        self.notion_client = NotionClient(self.config)
+        self.data_source_id = self.notion_client.resolve_data_source_id()
+
+        self.schema_reader = SchemaReader(
+            config=self.config,
+            notion_client=self.notion_client,
+        )
+        self.schema = self.schema_reader.load_and_validate(self.data_source_id)
+
+        self.field_mapper = FieldMapper(self.config)
+
+    def _sync_one_record(
         self,
-        processing_file: Path,
-        error_type: str,
-        error_message: str,
-        traceback_text: str | None = None,
-    ) -> None:
-        try:
-            queue_data = self.reader.read_json_file(processing_file)
-        except Exception:
-            queue_data = {
-                "unreadable_processing_file": str(processing_file),
+        index: int,
+        record: dict[str, Any],
+        data_source_id: str,
+        schema: DataSourceSchema,
+    ) -> dict[str, Any]:
+        assert self.notion_client is not None
+        assert self.field_mapper is not None
+
+        primary_value = self._record_primary_key_value(record)
+        primary_notion_field = self._primary_notion_field_name()
+        primary_notion_type = schema.property_type(primary_notion_field)
+
+        if primary_notion_type not in {"title", "rich_text"}:
+            raise SyncEngineError(
+                "Primary key lookup currently supports only title or rich_text "
+                f"Notion fields. Field={primary_notion_field!r}, "
+                f"type={primary_notion_type!r}"
+            )
+
+        properties = self.field_mapper.map_record(record, schema)
+
+        matched_pages = self.notion_client.find_pages_by_property_equals(
+            data_source_id=data_source_id,
+            property_name=primary_notion_field,
+            property_type=primary_notion_type,
+            value=primary_value,
+            page_size=3,
+        )
+
+        if len(matched_pages) > 1:
+            raise SyncEngineError(
+                f"Primary key is not unique in Notion. "
+                f"{self.primary_key}={primary_value!r}, matches={len(matched_pages)}"
+            )
+
+        if len(matched_pages) == 1:
+            page = matched_pages[0]
+            page_id = page.get("id")
+
+            if not isinstance(page_id, str) or not page_id.strip():
+                raise SyncEngineError("Matched Notion page has no valid id.")
+
+            response = self.notion_client.update_page(
+                page_id=page_id,
+                properties=properties,
+            )
+
+            return {
+                "index": index,
+                "primary_key": primary_value,
+                "action": "update",
+                "page_id": response.get("id", page_id),
+                "write_performed": True,
             }
 
-        queue_data["sync_status"] = {
-            "status": "error",
-            "failed_at": utc_now_iso(),
-            "mode": self.mode,
-            "error_type": error_type,
-            "error_message": error_message,
-            "traceback": traceback_text,
-            "note": (
-                "The queue file failed before successful completion. "
-                "It was moved to error for inspection or replay."
-            ),
+        response = self.notion_client.create_page(
+            data_source_id=data_source_id,
+            properties=properties,
+        )
+
+        return {
+            "index": index,
+            "primary_key": primary_value,
+            "action": "create",
+            "page_id": response.get("id"),
+            "write_performed": True,
         }
 
-        try:
-            self.reader.write_json_file_atomic(processing_file, queue_data)
-            error_file = self.locker.move_to_error(processing_file)
+    def _primary_notion_field_name(self) -> str:
+        return str(
+            self.primary_field_config.get(
+                "notion_field",
+                self.primary_key,
+            )
+        )
 
-            self.logger.warning(
-                "Queue file moved to error. file=%s error_type=%s",
-                error_file,
-                error_type,
+    def _record_primary_key_value(self, record: dict[str, Any]) -> str:
+        value = record.get(self.primary_key)
+
+        if value is None:
+            raise SyncEngineError(
+                f"Record is missing primary key: {self.primary_key}"
             )
 
-        except QueueMoveError as exc:
-            self.logger.error(
-                "Failed to move processing file to error. file=%s error=%s",
-                processing_file,
-                exc,
+        text = str(value).strip()
+
+        if not text:
+            raise SyncEngineError(
+                f"Record primary key is empty: {self.primary_key}"
             )
 
-    def _maybe_log_empty_queue(self, last_empty_log_at: float) -> float:
-        now = datetime.now(timezone.utc).timestamp()
-
-        if now - last_empty_log_at >= self.empty_queue_log_seconds:
-            counts = self.reader.get_queue_counts()
-
-            self.logger.info(
-                "Queue idle. counts=%s",
-                counts,
-            )
-
-            return now
-
-        return last_empty_log_at
+        return text

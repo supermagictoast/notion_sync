@@ -7,7 +7,7 @@ notion:
 target:
   name: internal_evidence_assets
   # 推荐直接填 data source id
-  notion_data_source_id: "35ba8ac0f04b805f9797c303e559bbf0"
+  notion_data_source_id: ""
 
   # 可保留 database_id 作为备用；如果没填 data_source_id，代码会尝试从 database 里找 data_sources
   notion_database_id: "35ba8ac0f04b805f9797c303e559bbf0"
@@ -73,60 +73,59 @@ sync:
 fields:
   evidence_id:
     notion_field: evidence_id
-    role: primary_key
-    required: true
     adapter: title_or_rich_text
+    required: true
 
   evidence_collection:
     notion_field: evidence_collection
-    required: true
     adapter: rich_text
+    required: true
 
   evidence_name:
     notion_field: evidence_name
-    required: false
     adapter: rich_text
+    required: true
 
   scene_type:
     notion_field: scene_type
+    adapter: rich_text
     required: false
-    adapter: select_or_multi_select
 
   evidence_type:
     notion_field: evidence_type
-    required: false
     adapter: select
+    required: false
 
   files_and_media:
     notion_field: files_and_media
-    required: false
     adapter: path_text
     upload_file: false
+    required: false
 
   evidence_description:
     notion_field: evidence_description
-    required: false
     adapter: rich_text
+    required: false
 
   business_context:
     notion_field: business_context
-    required: false
     adapter: rich_text
+    required: false
 
   sources:
     notion_field: sources
-    required: false
     adapter: relation
+    required: false
 
   created_at:
     notion_field: created_at
-    required: false
     adapter: date
+    required: false
 
   updated_at:
     notion_field: updated_at
-    required: false
     adapter: date
+    required: false
 
 validation:
   allow_unknown_record_fields: false

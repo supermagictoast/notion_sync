@@ -10,6 +10,7 @@ from typing import Any
 from config_loader import AppConfig
 from queue_locker import QueueClaimError, QueueLocker, QueueMoveError
 from queue_reader import QueueReadError, QueueReader
+from sync_engine import SyncEngine, SyncEngineError
 from validators import QueuePayloadValidator, QueueValidationError
 
 
@@ -19,21 +20,21 @@ def utc_now_iso() -> str:
 
 class QueueSyncWorker:
     """
-    Phase 3 queue worker.
+    Phase 4 queue worker.
 
     Responsibilities:
     - Continuously scan queue/pending.
     - Move pending files to processing.
     - Read JSON.
     - Validate local queue structure.
-    - Move valid files to done.
-    - Move invalid files to error.
+    - Call SyncEngine as the only business sync entrypoint.
+    - Move successful files to done.
+    - Move failed files to error.
 
-    Phase 3 boundary:
-    - Does not import notion_client.
-    - Does not call Notion.
-    - Does not perform Notion schema validation.
-    - Does not perform real database writes.
+    Boundary:
+    - Does not import notion_client directly.
+    - Does not build Notion payload directly.
+    - Does not upload files.
     """
 
     def __init__(self, config: AppConfig, mode: str) -> None:
@@ -44,6 +45,7 @@ class QueueSyncWorker:
         self.reader = QueueReader(config)
         self.locker = QueueLocker(config)
         self.validator = QueuePayloadValidator(config)
+        self.sync_engine = SyncEngine(config=config, mode=mode)
 
         self.poll_seconds = float(self.config.get("sync.poll_seconds", 5))
         self.max_files_per_cycle = int(
@@ -55,7 +57,7 @@ class QueueSyncWorker:
 
     def run(self, shutdown_event: Event) -> None:
         self.logger.info(
-            "Queue sync worker started in phase 3 local-validation mode. "
+            "Queue sync worker started in phase 4 Notion-sync mode. "
             "poll_seconds=%s mode=%s",
             self.poll_seconds,
             self.mode,
@@ -118,18 +120,19 @@ class QueueSyncWorker:
             queue_data = self.reader.read_json_file(processing_file)
 
             validated = self.validator.validate(queue_data)
+            sync_result = self.sync_engine.sync_queue_data(queue_data)
 
             self._annotate_success(
                 queue_data=queue_data,
                 validated_record_count=validated.record_count,
+                sync_result=sync_result,
             )
 
             self.reader.write_json_file_atomic(processing_file, queue_data)
-
             done_file = self.locker.move_to_done(processing_file)
 
             self.logger.info(
-                "Queue file validated and moved to done. file=%s records=%s",
+                "Queue file synced or handled and moved to done. file=%s records=%s",
                 done_file,
                 validated.record_count,
             )
@@ -141,9 +144,9 @@ class QueueSyncWorker:
                 exc,
             )
 
-        except (QueueReadError, QueueValidationError) as exc:
+        except (QueueReadError, QueueValidationError, SyncEngineError) as exc:
             self.logger.warning(
-                "Queue file failed validation. file=%s error=%s",
+                "Queue file failed. file=%s error=%s",
                 processing_file or pending_file,
                 exc,
             )
@@ -174,15 +177,20 @@ class QueueSyncWorker:
         self,
         queue_data: dict[str, Any],
         validated_record_count: int,
+        sync_result: dict[str, Any],
     ) -> None:
-        queue_data["phase3_status"] = {
-            "status": "validated_no_notion",
-            "validated_at": utc_now_iso(),
+        queue_data.pop("phase3_status", None)
+
+        queue_data["sync_status"] = {
+            "status": "handled",
+            "handled_at": utc_now_iso(),
             "mode": self.mode,
             "validated_record_count": validated_record_count,
+            "sync_result": sync_result,
             "note": (
-                "Phase 3 only validates local queue structure. "
-                "No Notion API call was made."
+                "In preview mode, no Notion write is performed. "
+                "In confirm mode, this minimal build does not write. "
+                "In auto mode, SyncEngine controls Notion writes."
             ),
         }
 
@@ -200,16 +208,18 @@ class QueueSyncWorker:
                 "unreadable_processing_file": str(processing_file),
             }
 
-        queue_data["phase3_status"] = {
-            "status": "error_no_notion",
+        queue_data.pop("phase3_status", None)
+
+        queue_data["sync_status"] = {
+            "status": "error",
             "failed_at": utc_now_iso(),
             "mode": self.mode,
             "error_type": error_type,
             "error_message": error_message,
             "traceback": traceback_text,
             "note": (
-                "Phase 3 validation failed before any Notion integration. "
-                "No Notion API call was made."
+                "The queue file failed before successful completion. "
+                "It was moved to error for inspection or replay."
             ),
         }
 

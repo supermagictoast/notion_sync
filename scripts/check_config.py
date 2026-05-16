@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dotenv import load_dotenv
 import argparse
 import json
 import sys
@@ -15,6 +16,15 @@ if str(SRC_DIR) not in sys.path:
 
 from config_loader import ConfigError, ensure_project_directories, load_config
 
+def load_project_env() -> None:
+    token_env_path = PROJECT_ROOT / "token.env"
+    default_env_path = PROJECT_ROOT / ".env"
+
+    if token_env_path.exists():
+        load_dotenv(dotenv_path=token_env_path, override=False)
+
+    if default_env_path.exists():
+        load_dotenv(dotenv_path=default_env_path, override=False)
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
